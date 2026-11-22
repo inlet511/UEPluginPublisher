@@ -11,7 +11,7 @@ use std::sync::{
 use ue_plugin_publisher::{
     config,
     engines::{self, Engine},
-    files, package,
+    files, filter, package,
     progress::{Event, Reporter},
     scanner::{self, Options, Report, Severity},
 };
@@ -143,11 +143,15 @@ enum Work {
     Preflight,
     Publish,
     Inspect,
+    FilterPreview,
+    FilterWrite,
 }
 enum Product {
     Engines(Vec<Engine>),
     Published,
     Inspected(Box<Report>),
+    FilterPreview(Box<filter::Preview>),
+    FilterWritten(Option<PathBuf>),
 }
 enum Message {
     Event(Event),
@@ -165,6 +169,107 @@ struct PluginRow {
     exclude: String,
     custom_engines: bool,
     engines: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy)]
+enum FilterAction {
+    Preview,
+    WriteBack,
+    ExcludeFiles,
+    ExcludeReadme,
+}
+
+fn exclusions(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn filter_tools(
+    ui: &mut egui::Ui,
+    plugin: &mut PluginRow,
+    preview: Option<&filter::Preview>,
+) -> Option<FilterAction> {
+    let mut action = None;
+    egui::CollapsingHeader::new("文件排除与 FilterPlugin 检查")
+        .default_open(true).show(ui, |ui| {
+            ui.label(RichText::new("排除文件只从发布包移除；Filter 中会清理对应规则，不新增负号排除项。").small().color(MUTED));
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("选择文件排除…").clicked() { action = Some(FilterAction::ExcludeFiles); }
+                if ui.button("排除根目录 README").clicked() { action = Some(FilterAction::ExcludeReadme); }
+                if ui.button("检查并预览 Filter").clicked() { action = Some(FilterAction::Preview); }
+            });
+            let patterns = exclusions(&plugin.exclude);
+            if !patterns.is_empty() {
+                ui.label(RichText::new("当前排除清单").small().color(MUTED));
+                let mut remove = None;
+                egui::ScrollArea::vertical().id_salt("excluded_files").max_height(120.0).show(ui, |ui| {
+                    for (index, pattern) in patterns.iter().enumerate() {
+                        ui.push_id(index, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.small_button("移除").clicked() { remove = Some(index); }
+                                ui.add(egui::Label::new(pattern).truncate()).on_hover_text(pattern);
+                            });
+                        });
+                    }
+                });
+                if let Some(index) = remove {
+                    plugin.exclude = patterns.iter().enumerate().filter(|(i, _)| *i != index)
+                        .map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
+                }
+            }
+            egui::CollapsingHeader::new("高级：手动编辑排除 glob").show(ui, |ui| {
+                ui.label(RichText::new("每行一个插件相对路径或 glob，例如 README.md、Docs/Internal/**。").small().color(MUTED));
+                multiline_field(ui, &mut plugin.exclude);
+            });
+            let current = preview.filter(|p| same(&p.input, Path::new(plugin.path.trim()))
+                && p.excludes == exclusions(&plugin.exclude));
+            if let Some(preview) = current {
+                ui.separator();
+                ui.label(format!("保留 {} 个文件 · 排除 {} 个文件", preview.paths.len(), preview.removed.len()));
+                for warning in &preview.warnings { ui.colored_label(WARN, warning); }
+                if !preview.errors.is_empty() {
+                    ui.label(RichText::new(format!("原 Filter 有 {} 项覆盖问题，生成配置会补齐可自动处理的规则。", preview.errors.len())).color(WARN));
+                    egui::CollapsingHeader::new("查看原配置问题").show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
+                            for error in &preview.errors { ui.label(error); }
+                        });
+                    });
+                }
+                if preview.generated_errors.is_empty() {
+                    ui.label(RichText::new("整理后：保留文件的过滤规则覆盖检查通过。").color(ACCENT));
+                } else {
+                    ui.colored_label(ERROR, "整理后仍有排除冲突，请从发布包排除相应文件或修正原规则。");
+                    for error in preview.generated_errors.iter().take(12) { ui.label(error); }
+                }
+                egui::CollapsingHeader::new("查看实际排除文件").show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                        for name in &preview.removed { ui.label(name); }
+                    });
+                });
+                egui::CollapsingHeader::new("Filter 修改前后").default_open(true).show(ui, |ui| {
+                    ui.columns(2, |columns| {
+                        for (column, title, text) in [(0, "当前配置", preview.original.as_str()), (1, "整理后配置", preview.generated.as_str())] {
+                            columns[column].label(title);
+                            let mut text = text;
+                            columns[column].add(egui::TextEdit::multiline(&mut text)
+                                .font(egui::TextStyle::Monospace).text_color(TEXT)
+                                .desired_rows(7).desired_width(f32::INFINITY));
+                        }
+                    });
+                });
+                if ui.add_enabled(preview.generated_errors.is_empty(), egui::Button::new("写回插件 Filter（备份原文件）"))
+                    .on_hover_text("修改所选插件的 Config/FilterPlugin.ini；原文件另存为 .bak。被排除的源文件不删除。").clicked() {
+                    action = Some(FilterAction::WriteBack);
+                }
+                ui.label(RichText::new("不写回也会在打包快照中自动整理。排除清单请另行保存到任务配置。").small().color(MUTED));
+            } else {
+                ui.label(RichText::new("修改路径或排除清单后，请重新检查并预览；打包会按最新文件重新计算。").small().color(MUTED));
+            }
+        });
+    action
 }
 impl From<config::Plugin> for PluginRow {
     fn from(p: config::Plugin) -> Self {
@@ -295,6 +400,7 @@ struct PublisherApp {
     search: String,
     missing_cjk: bool,
     logs_open: bool,
+    filter_preview: Option<Box<filter::Preview>>,
 }
 
 impl PublisherApp {
@@ -396,6 +502,7 @@ impl PublisherApp {
             search: String::new(),
             missing_cjk,
             logs_open: false,
+            filter_preview: None,
         };
         if app.profile.exists() {
             let path = app.profile.clone();
@@ -505,6 +612,22 @@ impl PublisherApp {
                                 report.count(Severity::Error) > 0 || !report.scan_complete;
                             self.status = report.overall.clone();
                             self.report = Some(*report);
+                        }
+                        Ok(Product::FilterPreview(preview)) => {
+                            self.status = format!(
+                                "Filter 检查完成：排除 {} 个文件，整理后 {} 项覆盖问题。",
+                                preview.removed.len(),
+                                preview.generated_errors.len()
+                            );
+                            self.has_error = !preview.generated_errors.is_empty();
+                            self.filter_preview = Some(preview);
+                        }
+                        Ok(Product::FilterWritten(backup)) => {
+                            self.status = backup.map_or_else(
+                                || "已创建插件 FilterPlugin.ini；源文件未删除。".into(),
+                                |p| format!("已写回 Filter；原文件备份：{}", p.display()),
+                            );
+                            self.log(self.status.clone());
                         }
                         Err(error) => self.error(error),
                     }
@@ -657,6 +780,106 @@ impl PublisherApp {
                     self.status = "配置已保存；旧版本保留为同目录 .bak。".into();
                 }
                 Err(error) => self.error(format!("保存失败：{error:#}")),
+            }
+        }
+    }
+
+    fn filter_action(&mut self, ctx: &egui::Context, action: FilterAction) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(plugin) = self.plugins.get(self.selected_plugin) else {
+            return;
+        };
+        let input = PathBuf::from(plugin.path.trim());
+        let patterns = exclusions(&plugin.exclude);
+        match action {
+            FilterAction::Preview => {
+                self.filter_preview = None;
+                self.worker(ctx, Work::FilterPreview, move |_| {
+                    Ok(Product::FilterPreview(Box::new(filter::preview(
+                        &input, &patterns,
+                    )?)))
+                });
+            }
+            FilterAction::WriteBack => {
+                let Some(preview) = self
+                    .filter_preview
+                    .take()
+                    .filter(|p| same(&p.input, &input) && p.excludes == patterns)
+                else {
+                    self.error("排除清单或插件路径已变化，请先重新检查并预览。");
+                    return;
+                };
+                self.worker(ctx, Work::FilterWrite, move |_| {
+                    Ok(Product::FilterWritten(filter::write_back(&preview)?))
+                });
+            }
+            FilterAction::ExcludeFiles | FilterAction::ExcludeReadme => {
+                let picked = (|| -> Result<Vec<String>> {
+                    let descriptor = files::descriptor(&input)?;
+                    let root = descriptor.parent().context("插件目录不存在")?;
+                    let selected: Vec<PathBuf> = if matches!(action, FilterAction::ExcludeReadme) {
+                        std::fs::read_dir(root)?
+                            .map(|entry| {
+                                let entry = entry?;
+                                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                                Ok((
+                                    entry.path(),
+                                    name == "readme" || name.starts_with("readme."),
+                                ))
+                            })
+                            .collect::<std::io::Result<Vec<_>>>()?
+                            .into_iter()
+                            .filter(|(path, readme)| *readme && path.is_file())
+                            .map(|(path, _)| path)
+                            .collect()
+                    } else {
+                        rfd::FileDialog::new()
+                            .set_directory(root)
+                            .pick_files()
+                            .unwrap_or_default()
+                    };
+                    let mut result = Vec::new();
+                    for path in selected {
+                        let path = files::canonical(&path)?;
+                        let relative = path
+                            .strip_prefix(root)
+                            .context("只能选择当前插件目录内的文件")?;
+                        let name = files::slash(relative)?;
+                        if same(&path, &descriptor)
+                            || name.eq_ignore_ascii_case("Config/FilterPlugin.ini")
+                        {
+                            bail!("不能排除插件描述符或 FilterPlugin.ini：{name}");
+                        }
+                        // A picked file is an exact path, not a user-entered glob.
+                        if name.contains(['*', '?', '[', ']', '{', '}']) {
+                            bail!("文件名含 glob 特殊字符，请先重命名后选择：{name}");
+                        }
+                        result.push(name);
+                    }
+                    Ok(result)
+                })();
+                match picked {
+                    Ok(names) => {
+                        let count = names.len();
+                        let mut patterns = patterns;
+                        for name in names {
+                            if !patterns.contains(&name) {
+                                patterns.push(name);
+                            }
+                        }
+                        self.plugins[self.selected_plugin].exclude = patterns.join("\n");
+                        self.filter_preview = None;
+                        self.dirty = true;
+                        self.status = if count == 0 {
+                            "未选择文件或根目录没有 README。".into()
+                        } else {
+                            format!("已加入 {count} 个文件；点击“检查并预览 Filter”查看结果。")
+                        };
+                    }
+                    Err(error) => self.error(format!("排除文件失败：{error:#}")),
+                }
             }
         }
     }
@@ -1031,6 +1254,7 @@ impl PublisherApp {
     }
 
     fn publish_page(&mut self, ctx: &egui::Context) {
+        let mut requested_filter_action = None;
         egui::SidePanel::left("plugins")
             .resizable(true)
             .default_width(250.0)
@@ -1160,10 +1384,9 @@ impl PublisherApp {
                                         }
                                     }
                                 }
-                                egui::CollapsingHeader::new("高级选项 · 排除文件").show(ui, |ui| {
-                                    ui.label(RichText::new("每行一个相对 glob，例如 Docs/Internal/**；原文件保持不变。").small().color(MUTED));
-                                    self.dirty |= multiline_field(ui, &mut plugin.exclude).changed();
-                                });
+                                let previous = plugin.exclude.clone();
+                                requested_filter_action = filter_tools(ui, plugin, self.filter_preview.as_deref());
+                                self.dirty |= previous != plugin.exclude;
                             } else {
                                 ui.label(RichText::new("从左侧添加插件后，在这里设置平台与版本。").color(MUTED));
                             }
@@ -1231,6 +1454,9 @@ impl PublisherApp {
                     });
                 });
             });
+        if let Some(action) = requested_filter_action {
+            self.filter_action(ctx, action);
+        }
     }
 
     fn inspect_page(&mut self, ctx: &egui::Context) {

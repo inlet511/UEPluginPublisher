@@ -1,9 +1,9 @@
 // Copyright 2026 Ken An. All Rights Reserved.
 
 //! Read-only checks for UE code plugin submissions, never content-project/UEFN rules.
+use crate::filter::Filter;
 use crate::{files, progress::Reporter};
 use anyhow::{bail, Context, Result};
-use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 use zip::{CompressionMethod, ZipArchive};
 
-pub const RULESET: &str = "UE-CodePlugin-2026-11-18";
+pub const RULESET: &str = "UE-CodePlugin-2026-11-22";
 pub const TECHNICAL: &str = "https://www.fab.com/o/technical-requirements";
 pub const STRUCTURE: &str = "https://dev.epicgames.com/documentation/en-us/fab/asset-file-format-and-structure-requirements-in-fab";
 const TRC: &str = "Volume Heatmap - UE Full TRC.pdf · Code Plugins";
@@ -413,50 +413,6 @@ fn read_entry(input: &mut Input, entry: &Entry, capture: bool) -> Result<(String
     Ok((format!("{:x}", hash.finalize()), text))
 }
 
-struct Filter {
-    rules: Vec<(bool, GlobMatcher)>,
-    uncertain: bool,
-}
-impl Filter {
-    fn parse(text: &str) -> Self {
-        let mut result = Self {
-            rules: Vec::new(),
-            uncertain: false,
-        };
-        let mut active = false;
-        for line in text.lines().map(str::trim) {
-            if line.starts_with('[') {
-                active = line == "[FilterPlugin]";
-                continue;
-            }
-            if !active || line.is_empty() || line.starts_with(';') {
-                continue;
-            }
-            let (include, rule) = if let Some(rule) = line.strip_prefix('-') {
-                (false, rule)
-            } else {
-                (true, line.strip_prefix('+').unwrap_or(line))
-            };
-            if rule.contains('[') || rule.contains(']') || rule.contains('\\') {
-                result.uncertain = true;
-                continue;
-            }
-            let glob = rule.trim_start_matches('/').replace("...", "**");
-            match GlobBuilder::new(&glob).literal_separator(false).build() {
-                Ok(glob) => result.rules.push((include, glob.compile_matcher())),
-                Err(_) => result.uncertain = true,
-            }
-        }
-        result
-    }
-    fn included(&self, name: &str, default: bool) -> bool {
-        self.rules.iter().fold(
-            default,
-            |value, (include, glob)| if glob.is_match(name) { *include } else { value },
-        )
-    }
-}
-
 fn descriptor_checks(
     report: &mut Report,
     path: &str,
@@ -526,6 +482,31 @@ fn descriptor_checks(
     {
         report.add(Severity::Warning, "FabURL", path, "缺少有效的 FabURL；已有商品 ID 时，这是提交前必须补齐的字段。", "使用发布者门户真实产品 ID 填写 com.epicgames.launcher://ue/Fab/product/<ID>，不要编造 ID。", "Fab §4.3.6.c");
     }
+    let platform_analysis = crate::platforms::analyze(
+        value,
+        &options.platforms,
+        crate::platforms::rule_for_version(value["EngineVersion"].as_str().unwrap_or("")),
+    );
+    for issue in &platform_analysis.issues {
+        let severity = match issue.level {
+            crate::platforms::Level::Error => Severity::Error,
+            crate::platforms::Level::Warning => Severity::Warning,
+            crate::platforms::Level::Manual => Severity::Manual,
+        };
+        report.add(
+            severity,
+            issue.rule,
+            path,
+            format!("{}：{}", issue.scope, issue.detail),
+            issue.suggestion,
+            "UE 插件/模块/依赖引用描述符平台语义 · 本机 UE5.8 源码核对",
+        );
+    }
+    report.add(if platform_analysis.issues.iter().any(|i| matches!(i.level,
+        crate::platforms::Level::Error | crate::platforms::Level::Manual)) { Severity::Manual } else { Severity::Pass },
+        "平台声明概览", path, platform_analysis.summary.join("\n"),
+        "按上述具体问题修正；模块类型、Target/Configuration、架构、平台扩展及 Build.cs 仍需实际验证。",
+        "UE 描述符静态范围分析，不替代构建与运行验收");
     let Some(modules) = value["Modules"].as_array().filter(|m| !m.is_empty()) else {
         report.add(
             Severity::Error,
@@ -565,55 +546,6 @@ fn descriptor_checks(
                 "包含真实模块规则和可读 C++ 源码。",
                 "Fab §4.3.6.1.a / .c",
             );
-        }
-        let allow = module.get("PlatformAllowList");
-        let deny = module.get("PlatformDenyList");
-        if allow.is_none() && deny.is_none() {
-            report.add(
-                Severity::Error,
-                "模块目标平台",
-                path,
-                format!("模块 {name} 缺少 PlatformAllowList / PlatformDenyList。"),
-                "为每个模块声明目标平台限制。",
-                "Fab §4.3.6.b / TRC",
-            );
-        }
-        for (key, list) in [("PlatformAllowList", allow), ("PlatformDenyList", deny)] {
-            if let Some(list) = list {
-                if !list
-                    .as_array()
-                    .is_some_and(|l| l.iter().all(|p| p.as_str().is_some_and(|p| !p.is_empty())))
-                {
-                    report.add(
-                        Severity::Error,
-                        "模块目标平台",
-                        path,
-                        format!("模块 {name} 的 {key} 应为平台字符串数组。"),
-                        "修正平台数组。",
-                        "Fab §4.3.6.b",
-                    );
-                }
-            }
-        }
-        if !options.platforms.is_empty() && module["Type"].as_str() == Some("Runtime") {
-            for platform in &options.platforms {
-                let allowed = allow.and_then(Value::as_array).map_or(true, |a| {
-                    a.iter().any(|p| p.as_str() == Some(platform.as_str()))
-                });
-                let denied = deny
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| a.iter().any(|p| p.as_str() == Some(platform.as_str())));
-                if !allowed || denied {
-                    report.add(
-                        Severity::Warning,
-                        "平台范围核对",
-                        path,
-                        format!("Runtime 模块 {name} 不支持预期平台 {platform}。"),
-                        "核对模块设计与商品页支持平台是否一致。",
-                        "Fab §4.2.3 / TRC",
-                    );
-                }
-            }
         }
     }
     if let Some(dependencies) = value["Plugins"].as_array() {
@@ -1022,6 +954,89 @@ pub fn scan(path: &Path, options: &Options, reporter: &Reporter) -> Result<Repor
         );
     }
     let filter = get_text("Config/FilterPlugin.ini").map(|t| Filter::parse(t));
+    if let Some(parsed) = &filter {
+        if parsed.sections == 0 {
+            report.add(
+                Severity::Error,
+                "FilterPlugin 配置节",
+                "Config/FilterPlugin.ini",
+                "未找到 [FilterPlugin] 节，过滤规则不会被正确读取。",
+                "使用发布页的“检查并预览 Filter”整理配置。",
+                "UE UAT FileFilter / TRC",
+            );
+        } else if parsed.sections > 1 {
+            report.add(
+                Severity::Warning,
+                "FilterPlugin 重复节",
+                "Config/FilterPlugin.ini",
+                format!(
+                    "发现 {} 个同名 [FilterPlugin] 节，建议合并为一个。",
+                    parsed.sections
+                ),
+                "使用发布页的“检查并预览 Filter”合并，保留原有规则优先级。",
+                "配置一致性 / UE UAT FileFilter",
+            );
+        }
+        if !parsed.duplicates.is_empty() {
+            report.add(
+                Severity::Warning,
+                "FilterPlugin 重复规则",
+                "Config/FilterPlugin.ini",
+                format!(
+                    "发现 {} 条重复规则：{}",
+                    parsed.duplicates.len(),
+                    parsed
+                        .duplicates
+                        .iter()
+                        .take(8)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("；")
+                ),
+                "保留相同规则最后一次出现的位置，不要任意排序包含与排除规则。",
+                "配置一致性 / UE UAT FileFilter",
+            );
+        }
+    } else if names.iter().any(|name| {
+        if let Some((top, _)) = name.split_once('/') {
+            !["Content", "Resources", "Source"].contains(&top)
+        } else {
+            !name.to_ascii_lowercase().ends_with(".uplugin")
+        }
+    }) {
+        report.add(
+            Severity::Error,
+            "FilterPlugin 配置节",
+            "Config/FilterPlugin.ini",
+            "缺少或无法读取 Config/FilterPlugin.ini。",
+            "生成 [FilterPlugin] 配置，明确包含 Shaders 等额外目录。",
+            "TRC · 额外文件与目录",
+        );
+    }
+    if let Some(parsed) = &filter {
+        let blocked: Vec<_> = names
+            .iter()
+            .filter(|name| {
+                name.split_once('/')
+                    .is_some_and(|(top, _)| ["Content", "Resources", "Source"].contains(&top))
+                    && !parsed.included(name, true)
+            })
+            .collect();
+        if !blocked.is_empty() {
+            report.add(
+                Severity::Error,
+                "FilterPlugin 排除冲突",
+                "Config/FilterPlugin.ini",
+                format!(
+                    "包内仍有 {} 个文件被过滤规则排除，例如 {}。",
+                    blocked.len(),
+                    blocked[0]
+                ),
+                "不准备提交的文件应从包中移除；需要提交的文件应修正过滤规则。",
+                "TRC · 包内容与 UAT 过滤一致性",
+            );
+        }
+    }
     for name in names
         .iter()
         .filter(|name| !name.contains('/') && !name.to_ascii_lowercase().ends_with(".uplugin"))

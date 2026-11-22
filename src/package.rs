@@ -23,6 +23,9 @@ struct Plan<'a> {
     name: String,
     engine: Engine,
     paths: Vec<PathBuf>,
+    removed: BTreeSet<String>,
+    filter_notes: Vec<String>,
+    platform_notes: Vec<String>,
 }
 
 fn code(path: &Path) -> bool {
@@ -99,18 +102,21 @@ fn checked_descriptor(path: &Path, platforms: &[String]) -> Result<Value> {
     {
         bail!("Set the publisher's CreatedBy field in {}", path.display());
     }
-    if let Some(supported) = descriptor["SupportedTargetPlatforms"].as_array() {
-        for platform in platforms {
-            if !supported
-                .iter()
-                .any(|p| p.as_str() == Some(platform.as_str()))
-            {
-                bail!(
-                    "Platform {platform} is not in SupportedTargetPlatforms: {}",
-                    path.display()
-                );
-            }
-        }
+    let analysis = crate::platforms::analyze(
+        &descriptor,
+        platforms,
+        crate::platforms::ModuleBuildRule::Unknown,
+    );
+    let errors: Vec<_> = analysis
+        .errors()
+        .map(|i| format!("{} · {}", i.scope, i.detail))
+        .collect();
+    if !errors.is_empty() {
+        bail!(
+            "插件平台配置存在冲突：{}\n{}",
+            path.display(),
+            errors.join("\n")
+        );
     }
     if let Some(modules) = descriptor.get("Modules") {
         let modules = modules.as_array().context("Modules must be an array")?;
@@ -167,7 +173,14 @@ fn plans(config: &config::Config) -> Result<Vec<Plan<'_>>> {
             bail!("Use an ASCII alphanumeric/underscore plugin descriptor name: {name}");
         }
         checked_descriptor(&descriptor, &plugin.platforms)?;
-        let paths = files::source_files(&root, &plugin.exclude)?;
+        let filter_preview = crate::filter::preview(&plugin.path, &plugin.exclude)?;
+        if !filter_preview.generated_errors.is_empty() {
+            bail!(
+                "整理 FilterPlugin 后仍有发布文件被排除，请先调整文件排除清单：\n{}",
+                filter_preview.generated_errors.join("\n")
+            );
+        }
+        let paths = &filter_preview.paths;
         let descriptor_name =
             PathBuf::from(descriptor.file_name().context("No descriptor filename")?);
         if !paths.contains(&descriptor_name) {
@@ -205,6 +218,31 @@ fn plans(config: &config::Config) -> Result<Vec<Plan<'_>>> {
             if files::overlaps(&engine.root, &output) {
                 bail!("Output must be outside engine installations");
             }
+            let mut platform_rule = crate::platforms::rule_for_engine(&engine.root);
+            if platform_rule == crate::platforms::ModuleBuildRule::Unknown {
+                platform_rule = crate::platforms::rule_for_version(&engine.label());
+            }
+            let platform_analysis = crate::platforms::analyze(
+                &files::read_json(&descriptor)?,
+                &plugin.platforms,
+                platform_rule,
+            );
+            let platform_errors: Vec<_> = platform_analysis
+                .errors()
+                .map(|i| format!("{} · {}", i.scope, i.detail))
+                .collect();
+            if !platform_errors.is_empty() {
+                bail!(
+                    "UE {} 平台预检查失败：\n{}",
+                    engine.label(),
+                    platform_errors.join("\n")
+                );
+            }
+            let platform_notes = platform_analysis
+                .issues
+                .iter()
+                .map(|i| format!("{} · {} · {}", i.rule, i.scope, i.detail))
+                .collect();
             if seen.insert(engine.root.clone()) {
                 plans.push(Plan {
                     plugin,
@@ -213,6 +251,14 @@ fn plans(config: &config::Config) -> Result<Vec<Plan<'_>>> {
                     name: name.clone(),
                     engine,
                     paths: paths.clone(),
+                    removed: filter_preview.removed.clone(),
+                    filter_notes: filter_preview
+                        .warnings
+                        .iter()
+                        .chain(filter_preview.errors.iter())
+                        .cloned()
+                        .collect(),
+                    platform_notes,
                 });
             }
         }
@@ -250,10 +296,6 @@ fn prepare_descriptor(plan: &Plan<'_>, snapshot: &Path) -> Result<()> {
                     }
                 }
             }
-            if module.get("PlatformAllowList").is_none() && module.get("PlatformDenyList").is_none()
-            {
-                module["PlatformAllowList"] = json!(plan.plugin.platforms);
-            }
         }
     }
     fs::write(
@@ -263,51 +305,27 @@ fn prepare_descriptor(plan: &Plan<'_>, snapshot: &Path) -> Result<()> {
     Ok(())
 }
 
-fn prepare_filter(snapshot: &Path) -> Result<()> {
+fn prepare_filter(snapshot: &Path, removed: &BTreeSet<String>) -> Result<()> {
     let config = snapshot.join("Config");
     fs::create_dir_all(&config)?;
     let path = config.join("FilterPlugin.ini");
-    let original = if path.is_file() {
-        fs::read_to_string(&path)?
-    } else {
-        String::new()
-    };
-    // Publisher rules come last so their exclusions cannot be silently overridden.
-    let mut filter = String::from("[FilterPlugin]\n");
-    let mut extras = Vec::new();
-    for entry in fs::read_dir(snapshot)? {
-        let entry = entry?;
-        let name = entry
-            .file_name()
-            .to_str()
-            .context("Non-Unicode filter path")?
-            .to_string();
-        if name
-            .chars()
-            .any(|c| matches!(c, '\n' | '\r' | '*' | '?' | '[' | ']' | ';'))
-        {
-            bail!("Cannot express custom path in FilterPlugin.ini: {name}");
-        }
-        if name.ends_with(".uplugin") || name == "Source" {
-            continue;
-        }
-        extras.push(if entry.file_type()?.is_dir() {
-            format!("/{name}/...")
-        } else {
-            format!("/{name}")
-        });
+    let original = crate::filter::read_filter(snapshot)?;
+    let mut kept: BTreeSet<String> = files::all_files(snapshot)?
+        .iter()
+        .map(|p| files::slash(p))
+        .collect::<Result<_>>()?;
+    kept.insert("Config/FilterPlugin.ini".into());
+    let text = crate::filter::synchronize(&original, &kept, removed)?;
+    let errors = crate::filter::coverage_errors(&text, &kept);
+    if !errors.is_empty() {
+        bail!(
+            "FilterPlugin 仍有未覆盖或被排除的发布文件，请调整文件排除清单：\n{}",
+            errors.join("\n")
+        );
     }
-    extras.sort();
-    for rule in extras {
-        filter.push_str(&rule);
-        filter.push('\n');
-    }
-    filter.push('\n');
-    filter.push_str(original.trim_start_matches('\u{feff}'));
-    fs::write(path, filter)?;
+    fs::write(path, text)?;
     Ok(())
 }
-
 fn batch_safe(path: &Path) -> Result<String> {
     let text = path.to_str().context("Non-Unicode process path")?;
     if text.chars().any(|c| {
@@ -392,8 +410,8 @@ fn terminate_build_tree(child: &mut std::process::Child) -> Result<()> {
     if !result.status.success() && child.try_wait()?.is_none() {
         bail!(
             "终止进程树失败：{} {}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
+            crate::output_text::decode(&result.stdout),
+            crate::output_text::decode(&result.stderr)
         );
     }
     Ok(())
@@ -423,6 +441,7 @@ fn build(
         format!("-TargetPlatforms={}", plan.plugin.platforms.join("+")),
         "-Rocket".into(),
         "-StrictIncludes".into(),
+        "-UTF8Output".into(),
     ];
     let mut command;
     #[cfg(windows)]
@@ -479,6 +498,7 @@ fn build(
     let mut reader = BufReader::new(File::open(log_path)?);
     let mut child = command.spawn().context("Cannot start RunUAT")?;
     let mut line = Vec::new();
+    let mut decoded_lines = crate::output_text::Lines::default();
     let mut was_forced = false;
     let mut memory_warning_logged = false;
     let status = (|| -> Result<std::process::ExitStatus> {
@@ -503,12 +523,13 @@ fn build(
             }
             line.clear();
             if reader.read_until(b'\n', &mut line)? > 0 {
-                let text = String::from_utf8_lossy(&line).trim_end().to_string();
-                if !memory_warning_logged && text.contains("Low on memory") {
-                    memory_warning_logged = true;
-                    reporter.status("检测到编译内存不足。可强制终止后启用低内存模式重试，并关闭不需要的编辑器或其他高内存程序。");
+                for text in decoded_lines.push(&line) {
+                    if !memory_warning_logged && text.contains("Low on memory") {
+                        memory_warning_logged = true;
+                        reporter.status("检测到编译内存不足。可强制终止后启用低内存模式重试，并关闭不需要的编辑器或其他高内存程序。");
+                    }
+                    reporter.log(text);
                 }
-                reporter.log(text);
                 continue;
             }
             if let Some(status) = child.try_wait()? {
@@ -518,7 +539,12 @@ fn build(
                     if reader.read_until(b'\n', &mut line)? == 0 {
                         break;
                     }
-                    reporter.log(String::from_utf8_lossy(&line).trim_end().to_string());
+                    for text in decoded_lines.push(&line) {
+                        reporter.log(text);
+                    }
+                }
+                if let Some(text) = decoded_lines.finish() {
+                    reporter.log(text);
                 }
                 return Ok(status);
             }
@@ -612,7 +638,7 @@ fn one(
     }
     files::write_json(&folder.join("OriginalSourceManifest.json"), &before)?;
     prepare_descriptor(plan, &snapshot)?;
-    prepare_filter(&snapshot)?;
+    prepare_filter(&snapshot, &plan.removed)?;
     let paths = files::all_files(&snapshot)?;
     audit(&snapshot, &plan.name, &paths)?;
     let source_manifest = files::manifest(&snapshot, &paths)?;
@@ -681,6 +707,8 @@ fn one(
         "max_parallel_actions": if config.low_memory_build && build_enabled { Some(config.max_parallel_actions) } else { None },
         "uat_arguments": args, "source_archive": source_zip, "binary_archive": binary_zip,
         "source_file_count": paths.len(), "uploaded": false,
+        "excluded_files": plan.removed,
+        "filter_synchronized": true,
         "note": "Technical package only; manual acceptance and marketplace review are separate."
     }))
 }
@@ -708,6 +736,24 @@ pub fn release_with(
     let plans = plans(config)?;
     reporter.progress(0, plans.len(), "预检查完成");
     for plan in &plans {
+        for note in &plan.platform_notes {
+            reporter.log(format!(
+                "平台配置 · {} / UE {} · {note}",
+                plan.name,
+                plan.engine.label()
+            ));
+        }
+        for note in &plan.filter_notes {
+            reporter.log(format!(
+                "FilterPlugin · {} · {note}（将在快照中自动整理）",
+                plan.name
+            ));
+        }
+        reporter.log(format!(
+            "{}：排除 {} 个文件，FilterPlugin 将按保留文件同步整理。",
+            plan.name,
+            plan.removed.len()
+        ));
         reporter.log(format!(
             "{} -> UE {} at {} / {} / {} files",
             plan.descriptor.display(),

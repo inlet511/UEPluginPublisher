@@ -5,7 +5,7 @@
     {
       "path": "D:/Plugins/VolumeHeatmap/VolumeHeatmap.uplugin",
       "platforms": ["Win64"],
-      "exclude": ["Tools/**"]
+      "exclude": ["Tools/**", "README.md"]
     }
   ],
   "build": true,

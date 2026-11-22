@@ -162,8 +162,7 @@ pub fn linked(metadata: &fs::Metadata) -> bool {
     false
 }
 
-/// Deterministic, conservative snapshot. No symlinks/junctions are followed.
-pub fn source_files(root: &Path, excludes: &[String]) -> Result<Vec<PathBuf>> {
+pub fn exclusion_globs(excludes: &[String]) -> Result<globset::GlobSet> {
     let mut globs = GlobSetBuilder::new();
     for pattern in excludes {
         if pattern.starts_with('/')
@@ -174,7 +173,12 @@ pub fn source_files(root: &Path, excludes: &[String]) -> Result<Vec<PathBuf>> {
         }
         globs.add(GlobBuilder::new(pattern).literal_separator(true).build()?);
     }
-    let globs = globs.build()?;
+    Ok(globs.build()?)
+}
+
+/// Deterministic, conservative snapshot. No symlinks/junctions are followed.
+pub fn source_files(root: &Path, excludes: &[String]) -> Result<Vec<PathBuf>> {
+    let globs = exclusion_globs(excludes)?;
     let mut result = Vec::new();
     let walker = WalkDir::new(root)
         .follow_links(false)

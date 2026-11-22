@@ -28,11 +28,24 @@ cargo build --release --locked
 
 “编译验证”使用 `BuildPlugin -StrictIncludes`，会关闭 PCH 与 Unity 编译，并检查编辑器及适用的 Development / Shipping 目标，耗时通常高于编辑器内的增量编译。Fab 提交使用源码 ZIP，二进制安装 ZIP 是可选产物；关闭二进制 ZIP 只省去它的压缩步骤，不会跳过编译验证。
 
+日志窗口优先按 UTF-8 读取完整行；Windows 编译器/链接器输出的本地编码行使用系统 OEM/ANSI 代码页回退解码（简体中文系统通常为 GBK/CP936）。读取中的半行与未完整中文字符会暂存，避免被替换为乱码。UAT 同时启用 `-UTF8Output`。磁盘中的 `BuildPlugin.log` 保留进程原始输出，外部文本编辑器可能仍需为本地编码行选择相应编码。
+
 两个程序分别为 `ue-plugin-publisher.exe`（图形界面）和 `ue-plugin-publisher-cli.exe`（终端批处理）。可以把 EXE 和入口脚本复制到独立目录使用，不依赖本仓库。Windows 界面读取系统微软雅黑等中文字体，不把字体复制到插件包中；未找到中文字体时会显示英文提示。
 
 仓库提供源码、入口脚本和已锁定的依赖清单，不附带本机构建产物。最新界面修改仅完成静态格式检查，本次仓库发布未重新编译、运行工具或验证真实构建任务；请在自己的目标引擎和平台上完成编译与验收。Windows 是主要使用平台，macOS/Linux 路径尚未经过同等验证。
 
-## 上传包检查
+## 文件排除与 FilterPlugin 配置
+
+打包页的“当前插件 → 文件排除与 FilterPlugin 检查”提供以下操作，检查和预览不需要选择引擎：
+
+1. 点击“选择文件排除…”多选当前插件内的文件，或点击“排除根目录 README”，自动加入实际存在的根目录 README 文件；子目录中的文档保留。清单中可逐项移除，复杂目录排除仍可在高级选项中输入相对 glob。
+2. 点击“检查并预览 Filter”，查看实际排除文件、原配置问题和 Filter 修改前后的内容。检查覆盖重复节、重复规则、额外目录/根文件缺少规则，以及仍留在包里的文件被原规则排除的冲突。
+3. 打包时自动从源码快照与最终 ZIP 移除排除清单中的文件，同时整理快照的 Filter：合并同名节、按原优先级去重、清理已排除文件或空目录的直接规则，补充 `/Shaders/...` 等实际额外目录。不会为排除项新增 `-/README.md` 等负号规则。宽泛 glob 与复杂规则保留；无法自动处理的冲突会阻止打包并提示调整。
+4. 如需修改开发插件自己的配置，点击“写回插件 Filter（备份原文件）”。原配置保存为同目录带时间戳的 `.bak`；被排除的开发源文件不删除。写回前会重新检查文件清单，预览过期时要求刷新。请另行保存任务配置，以便下次继续排除这些文件。
+
+插件描述符和 `Config/FilterPlugin.ini` 不能排除。上传包检查页仍是只读检查，不会改写待上传 ZIP；要移除其中的文件，应从打包页重新生成发布包。
+
+## 上传包检查用法
 
 切换到“上传包检查”，选择准备提交的 ZIP、`.uplugin` 或插件目录，点击“开始扫描”。可以把 ZIP 拖进窗口直接定位到该页。扫描不需要安装 UE，不执行插件代码，也不解压或改写原包；单独点击导出时才写入 JSON / Markdown 报告。
 
@@ -50,6 +63,18 @@ cargo build --release --locked
 ```
 
 命令行遇到错误或扫描不完整返回非零；提醒/待验证不会伪装成全部审核通过。`--report` 只创建新文件，不覆盖旧报告。
+
+## 平台声明一致性
+
+上传包检查与发布预检查共用同一套平台分析。按插件根对象、`Modules` 模块、`Plugins` 依赖引用分别读取字段，检查数组与布尔值类型、重复平台、标准名称大小写、新旧 Allow/Deny 字段冲突、Allow 与 Deny 重叠、字段放错位置，以及所选发布平台是否超出插件声明。
+
+- `.uplugin` 根对象使用 `SupportedTargetPlatforms` 与 `HasExplicitPlatforms`。根对象的 `PlatformAllowList` / `PlatformDenyList` 不作为整体限制生效，会报字段位置错误；模块内的 `SupportedTargetPlatforms` 同样会提示放错位置。
+- 根对象的 `SupportedTargetPlatforms` 缺失或为空、且 `HasExplicitPlatforms=false` 时不限平台；`HasExplicitPlatforms=true` 时，空或缺失列表表示基础描述符不支持任何平台，需检查平台扩展。
+- 模块空 AllowList 不能简单套用根对象的语义。本机 UE5.8 的 UBT 对“列表缺失”和“存在的空列表”作不同判断，后者不编译任何平台；C++ 运行时还按 `HasExplicitPlatforms` 与非空列表判断。因此工具分别分析，发现编译/运行时差异时标为待验证。发布预检查优先读取所选引擎的 UBT 源码确认判定方式；离线扫描仅对已核对的 UE5.8 使用已知模型，其他版本的歧义空列表保留待验证。
+- 不要求每个模块列表相同。Editor 模块可只面向宿主平台；不同 Runtime、ClientOnly、ServerOnly 等模块可按用途分工。运行时模块声明超出插件范围、或插件某个声明平台没有任何运行时模块覆盖时会提醒，不会擅自扩大或统一列表。
+- 依赖引用中的平台限制与其 `SupportedTargetPlatforms` 也会核对；允许按平台启用可选依赖，不要求所有依赖覆盖全部平台。依赖插件自身的真实范围仍需检查其独立描述符。
+
+明确的类型、字段位置、Allow/Deny 重叠、新旧字段冲突和发布范围错误会阻止打包。提醒与待验证项目会写入日志/扫描报告。打包不再为缺少列表的模块自动填入全部发布平台，只在无冲突时转换旧字段名。架构、Target/Configuration、平台扩展、Build.cs 与 SDK 条件不靠这些字段就能完全证明，仍需实际构建与运行验证。
 
 ## 自动发现与手动选择 UE5
 
@@ -83,7 +108,7 @@ cargo build --release --locked
 
 配置字段：
 
-VolumeHeatmap 示例通过 `Tools/**` 演示排除内部工具目录；请按你的插件实际情况修改。通用界面和向导不猜测任意插件的草稿目录；请用 `exclude` 指定应排除的内部文件。
+VolumeHeatmap 示例通过 `Tools/**` 排除内部工具目录，并通过 `README.md` 排除插件根目录说明文件；子目录中的 README 不受此条影响。请按你的插件实际情况修改。通用界面和向导不猜测任意插件的草稿目录；请用 `exclude` 指定应排除的内部文件。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -106,13 +131,13 @@ VolumeHeatmap 示例通过 `Tools/**` 演示排除内部工具目录；请按你
 
 1. 检查每个插件仅含一个描述符、作者已填写、目标平台未超出插件声明、源码开头有含年份的 copyright 注释、Python 位于 `Content/Python`、包含插件目录名的相对文件路径不超过 170 字符。
 2. 复制独立源码快照，记录复制前后 SHA256。默认排除根目录 `Binaries`、`Build`、`Intermediate`、`Saved`、`DerivedDataCache`、`HostProject`、`target`，以及隐藏目录、Python 缓存、`node_modules` 和常见本地临时文件。`Source/ThirdParty` 内真实依赖库会保留，不按二进制扩展名一刀切删除。链接/junction 必须替换成真实发布文件。
-3. **只在快照中**写入对应 `EngineVersion`、`Installed=false`；保留现有模块平台限制，转换旧平台字段，缺少限制的模块才补充所选平台。补充 `Config/FilterPlugin.ini`，明确包含 Shaders、Config、Content、Resources 及其他随包自定义目录/根文件。
+3. **只在快照中**写入对应 `EngineVersion`、`Installed=false`；保留现有模块平台限制，转换旧平台字段，缺少限制的模块才补充所选平台。整理 `Config/FilterPlugin.ini`，明确包含 Shaders、Config 等额外目录及根文件，保留原有仍然适用的规则；Content、Resources、Source 按 UE 默认结构处理。
 4. 调用该引擎的 `RunUAT BuildPlugin -Rocket -StrictIncludes -TargetPlatforms=...`。完整输出进入独立日志，同时显示到控制台。不启动编辑器、游戏、Cook 或自动化测试。
 5. 核对 UAT 输出中的每个输入文件均存在且内容一致（描述符允许 UAT 设置安装字段，但引擎和模块字段须一致）。成功后压缩快照为源码提交 ZIP；可选压缩 UAT 结果为二进制 ZIP。回读 ZIP 全部文件并核对 SHA256，生成 `.sha256` 和 JSON 报告。
 
 每次新建发布目录，不覆盖历史发布、不删除或同步工作插件；也不会自动从另一份示例工程挑选资产。应先自行保存、整理要发布的主插件内容。源码快照可用 `exclude` 排除内部文件；工具不会自动判断未知自定义文件是否应该公开。
 
-快照新增的默认过滤包含规则放在原规则之前，避免覆盖发布者已有的排除规则。若原 `FilterPlugin.ini` 排除了仍在快照中的文件，构建后的完整性核对会失败；把这些文件同时加入配置的 `exclude` 后再发布。纯源码模式不会执行 UAT 的过滤器，因此发布范围以 `exclude` 为准。
+快照的过滤规则合并为单个 `[FilterPlugin]` 节；相同规则只保留最后一次出现，原有规则的先后优先级保持不变。新增的默认包含规则放在原规则之前，避免覆盖发布者已有的排除规则。若原 `FilterPlugin.ini` 排除了仍准备保留的文件，预检查会提示冲突并阻止打包；把不需要的文件加入 `exclude`，或人工修正原规则后再发布。纯源码模式不会执行 UAT 的过滤器，因此发布范围以 `exclude` 为准。
 
 ```text
 releases/release-<唯一编号>/

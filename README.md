@@ -16,6 +16,7 @@ The tool runs independently of any particular plugin or Unreal project. It prepa
 - Low-memory compilation mode with a configurable concurrency limit for engines supporting `UBT_EXTRA_ARGS`.
 - Stop after the current task, or force-stop the UAT process tree started by the tool.
 - Read-only inspection of a prepared ZIP, `.uplugin`, or plugin folder, with searchable findings and JSON / Markdown exports. Inspection does not require UE.
+- Per-file exclusion with a root README shortcut, FilterPlugin diagnostics, before/after previews, and an optional backup-protected write-back to the development plugin.
 
 ## Build and launch
 
@@ -58,6 +59,10 @@ For a C++ code plugin, a source submission includes its `.uplugin`, `Source`, an
 
 ## Profiles and CLI
 
+On the publishing page, expand **文件排除与 FilterPlugin 检查** to select individual files or exclude root README files. Click **检查并预览 Filter** to inspect duplicate sections/rules, coverage, excluded files, and the proposed configuration. Packaging removes excluded files from the source snapshot and ZIP and cleans their direct Filter rules; it does not add negative rules such as `-/README.md`. Original wildcard rule order is preserved. Retained files conflicting with existing exclusion rules must be resolved before packaging.
+
+The optional **写回插件 Filter（备份原文件）** button updates the development plugin's configuration and saves the previous file as a timestamped `.bak`. It does not delete development files. Save the profile separately to retain the exclusion list. Previewing and writing Filter settings do not require an engine selection. The standalone inspection page remains read-only; it reports issues in a prepared ZIP without editing that ZIP.
+
 Copy `publisher.example.json` to your own `publisher.json` and change all placeholder paths. Relative paths resolve against the profile's directory. Personal profiles, outputs, logs, and build artifacts are ignored by Git. `volume-heatmap.example.json` illustrates a single plugin using low-memory mode; the example plugin itself is not included.
 
 ```powershell
@@ -88,6 +93,12 @@ Strict include validation disables PCH and Unity compilation and can be substant
 During a build, **强制终止** force-stops the tool's UAT process tree. **当前任务结束后停止** waits for the current task to finish. Copying, hashing, and ZIP operations stop at their next cancellation checkpoint. Logs and completed tasks are retained.
 
 ## Inspection scope
+
+Platform consistency is shared between submission inspection and release preflight. The analyzer distinguishes the plugin root, module declarations, and dependency references; validates types, duplicates, casing, conflicting legacy/current fields and allow/deny overlaps; and checks selected targets against the plugin's supported platforms. Misplaced root allow/deny fields and module-level `SupportedTargetPlatforms` are errors. Different module lists are valid, including editor host restrictions and separate optional runtime backends.
+
+Empty arrays are interpreted per descriptor kind. An empty root supported list is unrestricted unless `HasExplicitPlatforms` is true. Module behavior is more subtle: the inspected UE5.8 UBT implementation distinguishes a missing allow list from an explicitly empty list, while runtime code also evaluates `HasExplicitPlatforms`. Divergent or unconfirmed behavior is reported for manual verification. Packaging inspects the selected engine's UBT source where available; offline analysis only assumes the inspected UE5.8 model for that version. Unknown/custom platform names remain manual checks rather than being rejected by a closed static list.
+
+Definite configuration errors block packaging; optional module coverage differences and conditional dependency restrictions are handled separately. Packaging no longer fills unspecified module lists with all selected platforms. Target/configuration, architecture, platform extensions, Build.cs, SDK availability and the dependent plugins' own descriptors still require further validation.
 
 The bundled rules target **UE5 C++ code plugin source submissions**, not full projects, UEFN products, or content-only asset packs. The rules were checked on **2026-11-18** against the [Fab technical requirements](https://www.fab.com/o/technical-requirements), [file-format and structure requirements](https://dev.epicgames.com/documentation/en-us/fab/asset-file-format-and-structure-requirements-in-fab), and a plugin review feedback document. That feedback PDF is not distributed or required to use this repository.
 

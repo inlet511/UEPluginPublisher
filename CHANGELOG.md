@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Share platform descriptor analysis between submission inspection and release preflight, including field placement, legacy conflicts, duplicate entries, allow/deny overlaps and target support.
+- Distinguish root, module and dependency-reference empty-list semantics; report build/runtime ambiguities and preserve intentional editor/optional-module differences.
+- Stop automatically populating unspecified module platform allow lists during packaging.
+
+- Decode native Windows compiler/linker log lines using the local code page when they are not UTF-8, and buffer incomplete lines to preserve split multibyte characters.
+- Request UTF-8 output from AutomationTool while preserving the raw build log.
+
+- Added per-file exclusions and a root README shortcut in the publishing UI.
+- Added FilterPlugin diagnostics, before/after previews, and optional source configuration write-back with backups.
+- Synchronize Filter rules with retained submission files without generating negative rules for removed files.
+- Report duplicate FilterPlugin sections/rules and retained-file exclusion conflicts during standalone inspection.
+
 ## 0.2.0
 
 - Added a desktop interface alongside the CLI, including multiple plugin profiles, engine discovery, per-plugin settings, and live task logs.
